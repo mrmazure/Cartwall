@@ -6,15 +6,20 @@
    • Offline → fallback sur le cache
    ───────────────────────────────────────────────────────────── */
 
-const CACHE = 'cartwall-v2';
+// Version de l'app : doit correspondre à APP_VERSION (js/app.js) et aux
+// ?v= de index.html. Changer cette valeur purge l'ancien cache.
+const VERSION = '3.0';
+const CACHE = `cartwall-v${VERSION}`;
+// Chemins relatifs à l'emplacement de sw.js : l'app fonctionne aussi
+// dans un sous-dossier (ex. https://exemple.be/cartwall/).
 const SHELL = [
-  '/',
-  '/index.html',
-  '/style.css',
-  '/manifest.json',
-  '/favicon.png',
-  '/rt_logo_head.png',
-  '/js/app.js'
+  './',
+  './index.html',
+  `./style.css?v=${VERSION}`,
+  `./manifest.json?v=${VERSION}`,
+  './favicon.png',
+  './rt_logo_head.png',
+  `./js/app.js?v=${VERSION}`
 ];
 
 // ── Install : pré-cache le shell ────────────────────────────

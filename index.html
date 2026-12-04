@@ -11,15 +11,17 @@
   <meta name="twitter:image" content="https://cartwall.radiotools.be/seo_rtbe.png" />
   <title>RadioTools – Cartwall By MrMazure</title>
   <link rel="icon" href="favicon.png" />
-  <link rel="manifest" href="manifest.json" />
+  <link rel="manifest" href="manifest.json?v=3.0" />
   <meta name="theme-color" content="#6366f1" />
+  <!-- VERSION : à modifier ici (meta + ?v= ci-dessous), dans js/app.js (APP_VERSION) et sw.js (VERSION) -->
+  <meta name="app-version" content="3.0" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Cartwall" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=3.0" />
 </head>
 
 <body>
@@ -60,8 +62,10 @@
         <div class="more-dropdown" id="moreDropdown">
           <button id="savePalette" title="Sauvegarder la configuration">💾 Sauvegarder</button>
           <button id="loadPalette" title="Charger une configuration">📂 Charger</button>
+          <button id="countdownBtn" title="Ouvrir le décompte dans une fenêtre séparée (2nd écran, co-animateur)">⏱️ Vue décompte</button>
           <button id="collabBtn" title="Mode Contrôle à distance">🤝 Contrôle à distance</button>
           <button id="clearAll" title="Vider la palette">🗑️ Palette vierge</button>
+          <div class="app-version" id="appVersion"></div>
         </div>
       </div>
       <button id="audioOutputBtn" title="Choisir la carte son de sortie du master">🔊 Carte son de sortie</button>
@@ -73,7 +77,7 @@
   <div id="grid"></div>
 
   <!-- Hidden inputs -->
-  <input id="filePicker" type="file" accept="audio/*" hidden />
+  <input id="filePicker" type="file" accept="audio/*" multiple hidden />
   <input id="paletteLoader" type="file" accept=".json" hidden />
 
   <!-- Context menu -->
@@ -107,11 +111,11 @@
   <!-- PeerJS -->
   <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
   <!-- App -->
-  <script src="js/app.js"></script>
+  <script src="js/app.js?v=3.0"></script>
   <!-- Service Worker -->
   <script>
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js');
+      navigator.serviceWorker.register('sw.js'); // relatif : l'app peut vivre dans un sous-dossier
     }
   </script>
 </body>

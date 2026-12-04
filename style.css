@@ -225,6 +225,20 @@ header {
   border-color: transparent !important;
 }
 
+.app-version {
+  margin-top: 4px;
+  padding: 6px 14px 4px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--txt-muted, #9ca3af);
+  text-align: right;
+  user-select: text;
+}
+
+.app-version.mismatch {
+  color: #f59e0b;
+}
+
 .btn-text {
   display: none;
 }
@@ -800,6 +814,29 @@ body.is-client .cart {
   }
 }
 
+/* ── Normalisation Badge ──────────────────────────────────── */
+.norm-badge {
+  position: absolute;
+  bottom: 10px;
+  left: 6px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid #10b981;
+  color: #10b981;
+  font-size: 0.58rem;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.norm-badge.limited {
+  border-color: #f59e0b;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.16);
+}
+
 /* ── Shortcut / MIDI Badge ────────────────────────────────── */
 .shortcut-badge {
   position: absolute;
@@ -1293,4 +1330,34 @@ body.is-client .cart {
   .cue-controls-row {
     gap: 0.5rem;
   }
+}
+
+/* ── Toasts (messages non bloquants) ──────────────────────── */
+#toastBox {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 2000;
+  max-width: min(560px, calc(100vw - 32px));
+}
+
+.toast {
+  background: var(--bg-panel);
+  color: var(--txt);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--border-r);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  padding: 10px 14px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.toast-warn {
+  border-left-color: #f59e0b;
 }

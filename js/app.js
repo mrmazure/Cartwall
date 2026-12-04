@@ -19,6 +19,13 @@
    1. CONSTANTS & UTILITIES
    ============================================================= */
 
+/**
+ * Version de l'application. À changer en même temps que :
+ *  - index.html : <meta name="app-version"> et les ?v= (css, js, manifest)
+ *  - sw.js      : VERSION (purge le cache hors-ligne)
+ */
+const APP_VERSION = '3.0';
+
 const NB_CARTS = 25;
 const FADE_MS = 500;
 const GAP = 10;
@@ -104,7 +111,9 @@ function getAudioCtx() {
   if (!_sharedAudioCtx || _sharedAudioCtx.state === 'closed') {
     _sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
   }
-  if (_sharedAudioCtx.state === 'suspended') _sharedAudioCtx.resume();
+  // Sans geste utilisateur (ex. décodage au chargement), resume() est refusé :
+  // sans conséquence, le contexte reprendra au premier clic.
+  if (_sharedAudioCtx.state === 'suspended') _sharedAudioCtx.resume().catch(() => {});
   return _sharedAudioCtx;
 }
 
@@ -126,9 +135,13 @@ function _glBounds(cartEl) {
 function glCurrentTime(cartEl) {
   if (!cartEl._glActive) return cartEl.audio.currentTime;
   const ctx = getAudioCtx();
-  const { ls, ll } = _glBounds(cartEl);
+  const { ls, le, ll } = _glBounds(cartEl);
   const elapsed = ctx.currentTime - cartEl._glStartCtxTime;
-  return ls + (elapsed % ll);
+  // La source a démarré à _glStartOffset (reprise après pause) : elle joue
+  // jusqu'à loopEnd, puis boucle entre loopStart et loopEnd.
+  const start = cartEl._glStartOffset ?? ls;
+  const pos   = start + elapsed;
+  return pos < le ? pos : ls + ((pos - le) % ll);
 }
 
 /**
@@ -154,7 +167,7 @@ function startGaplessLoop(cartEl) {
   }
 
   cartEl._glGain.gain.cancelScheduledValues(ctx.currentTime);
-  cartEl._glGain.gain.setValueAtTime(getCartVolume(cartEl), ctx.currentTime);
+  cartEl._glGain.gain.setValueAtTime(gaplessVolume(cartEl), ctx.currentTime);
 
   // Crée un nouveau nœud source
   const src = ctx.createBufferSource();
@@ -164,14 +177,59 @@ function startGaplessLoop(cartEl) {
   src.loopEnd   = le;
   src.connect(cartEl._glGain);
 
-  const offset       = (cartEl._glOffset !== undefined) ? cartEl._glOffset : ls;
-  const ctxNow       = ctx.currentTime;
+  let offset = (cartEl._glOffset !== undefined) ? cartEl._glOffset : ls;
+  // Cue modifiés pendant la pause : on ramène la reprise dans la boucle.
+  if (!(offset >= ls && offset < le)) offset = ls;
+  const ctxNow = ctx.currentTime;
   src.start(ctxNow, offset);
 
   cartEl._glSource       = src;
   cartEl._glStartCtxTime = ctxNow;
+  cartEl._glStartOffset  = offset;
   cartEl._glActive       = true;
   return true;
+}
+
+/**
+ * Boucle désactivée pendant une lecture gapless : la lecture continue sans
+ * interruption en natif, à la même position. L'état bascule tout de suite
+ * en natif (un clic d'arrêt agit donc sur la lecture native) ; l'ancienne
+ * source n'est coupée qu'une fois l'élément <audio> réellement parti.
+ */
+function handoverGaplessToNative(cartEl) {
+  const pos    = glCurrentTime(cartEl);
+  const oldSrc = cartEl._glSource;
+  cartEl._glSource = null;
+  cartEl._glActive = false;
+  cartEl._glOffset = _glBounds(cartEl).ls;
+
+  let done = false;
+  const stopOld = () => {
+    if (done) return;
+    done = true;
+    cartEl.audio.removeEventListener('playing', stopOld);
+    if (oldSrc) { try { oldSrc.stop(); } catch (_) {} oldSrc.disconnect(); }
+  };
+  cartEl.audio.addEventListener('playing', stopOld);
+  setTimeout(stopOld, 1000); // filet de sécurité
+
+  const audio = cartEl.audio;
+  if (audio.duration) audio.currentTime = pos;
+  audio.volume = nativeVolume(cartEl);
+  audio.play().catch(stopOld);
+}
+
+/**
+ * Boucle activée pendant une lecture native : on passe en boucle gapless à
+ * la même position (la boucle native, elle, ne respecte pas les cue).
+ */
+function handoverNativeToGapless(cartEl) {
+  const audio = cartEl.audio;
+  cartEl._glOffset = audio.currentTime;   // ramené dans [cueIn, cueOut) si besoin
+  if (!startGaplessLoop(cartEl)) return;  // buffer pas prêt : boucle native
+  audio.pause();
+  const dur = audio.duration || 0;
+  audio.currentTime = (cartEl.cueIn !== null && dur) ? cartEl.cueIn * dur : 0;
 }
 
 /** Mets la boucle gapless en pause (mémorise la position). */
@@ -198,12 +256,16 @@ function stopGaplessLoop(cartEl) {
 
 /** Fade-out du GainNode gapless sur FADE_MS ms, puis appelle cb. */
 function fadeOutGaplessLoop(cartEl, cb) {
+  clearTimeout(cartEl._glFadeTimer);
   const ctx = getAudioCtx();
   const g   = cartEl._glGain.gain;
   g.cancelScheduledValues(ctx.currentTime);
   g.setValueAtTime(g.value, ctx.currentTime);
   g.linearRampToValueAtTime(0, ctx.currentTime + FADE_MS / 1000);
-  setTimeout(cb, FADE_MS);
+  cartEl._glFadeTimer = setTimeout(() => {
+    cartEl._glFadeTimer = null;
+    cb && cb();
+  }, FADE_MS);
 }
 
 /* ---------------------------------------------------------------
@@ -217,16 +279,35 @@ function fadeOutGaplessLoop(cartEl, cb) {
  * @param {Function} [cb]
  */
 function fadeOut(el, ms = FADE_MS, cb) {
+  clearInterval(el._fadeTimer);   // un seul fondu à la fois par élément
   const step = 50 / ms;
-  const id = setInterval(() => {
+  el._fadeTimer = setInterval(() => {
     if (el.volume - step <= 0) {
       el.volume = 0;
-      clearInterval(id);
+      clearInterval(el._fadeTimer);
+      el._fadeTimer = null;
       cb && cb();
     } else {
       el.volume -= step;
     }
   }, 50);
+}
+
+/**
+ * Annule tout fondu en cours sur une cartouche (natif et gapless), sans
+ * exécuter son callback : à appeler avant de (re)lancer la lecture ou de
+ * changer de fichier, sinon le fondu finirait par couper le nouveau son.
+ * @param {HTMLElement} cartEl
+ */
+function cancelFade(cartEl) {
+  if (cartEl.audio && cartEl.audio._fadeTimer) {
+    clearInterval(cartEl.audio._fadeTimer);
+    cartEl.audio._fadeTimer = null;
+  }
+  if (cartEl._glFadeTimer) {
+    clearTimeout(cartEl._glFadeTimer);
+    cartEl._glFadeTimer = null;
+  }
 }
 
 /* ---------------------------------------------------------------
@@ -251,15 +332,276 @@ function getCartVolume(cartEl) {
 function setCartVolume(cartEl, vol) {
   vol = Math.max(0, Math.min(1, vol));
   cartEl.userVolume = vol;
-  // Application en direct sur le chemin audio actif
+  applyCartGainLive(cartEl);
+  scheduleAutoSave();
+}
+
+/* ---------------------------------------------------------------
+   3d. NORMALISATION (EBU R128, -23 LUFS)
+   Le fichier n'est jamais modifié : on mesure son loudness intégré
+   (ITU-R BS.1770-4) et on applique un gain à la lecture. Désactiver
+   la normalisation remet simplement ce gain à 1.
+   --------------------------------------------------------------- */
+
+const NORM_TARGET_LUFS = -23;
+/** Crête max autorisée après gain (dBFS) : évite l'écrêtage en cas de boost. */
+const NORM_MAX_PEAK_DB = -1;
+
+/** Gain de normalisation actif (1 si désactivée ou pas encore mesurée). */
+function getNormGain(cartEl) {
+  return (cartEl.normalize && typeof cartEl.normGain === 'number') ? cartEl.normGain : 1;
+}
+
+/** Volume final du chemin gapless (Web Audio : peut dépasser 1). */
+function gaplessVolume(cartEl) {
+  return getCartVolume(cartEl) * getNormGain(cartEl);
+}
+
+/**
+ * Volume à donner à l'élément <audio> natif (0-1). Si la cartouche est
+ * routée dans Web Audio (boost > 1), le gain de normalisation est porté par
+ * son GainNode et l'élément ne reçoit que le volume utilisateur.
+ */
+function nativeVolume(cartEl) {
+  if (cartEl._mediaGain) return getCartVolume(cartEl);
+  return Math.min(1, getCartVolume(cartEl) * getNormGain(cartEl));
+}
+
+/** Met à jour le GainNode du routage Web Audio de l'élément natif (s'il existe). */
+function applyMediaGain(cartEl) {
+  if (!cartEl._mediaGain) return;
+  const ctx = getAudioCtx();
+  cartEl._mediaGain.gain.cancelScheduledValues(ctx.currentTime);
+  cartEl._mediaGain.gain.setValueAtTime(getNormGain(cartEl), ctx.currentTime);
+}
+
+/** Applique en direct volume utilisateur + normalisation au chemin audio actif. */
+function applyCartGainLive(cartEl) {
+  applyMediaGain(cartEl);
+  // Pendant un fondu, on ne remonte pas le volume (le fondu va à son terme).
   if (cartEl._glActive && cartEl._glGain) {
+    if (cartEl._glFadeTimer) return;
     const ctx = getAudioCtx();
     cartEl._glGain.gain.cancelScheduledValues(ctx.currentTime);
-    cartEl._glGain.gain.setValueAtTime(vol, ctx.currentTime);
-  } else if (!cartEl.audio.paused) {
-    cartEl.audio.volume = vol;
+    cartEl._glGain.gain.setValueAtTime(gaplessVolume(cartEl), ctx.currentTime);
+  } else if (!cartEl.audio.paused && !cartEl.audio._fadeTimer) {
+    cartEl.audio.volume = nativeVolume(cartEl);
   }
+}
+
+/**
+ * Le contexte Web Audio peut-il sortir sur la carte son choisie ?
+ * Toujours vrai sur la sortie par défaut ; sinon il faut AudioContext.setSinkId
+ * (Chrome/Edge 110+, absent de Firefox et Safari).
+ */
+function canRouteToSelectedOutput() {
+  if (!selectedOutputDeviceId || selectedOutputDeviceId === 'default') return true;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  return !!(AC && typeof AC.prototype.setSinkId === 'function');
+}
+
+/** Boost de normalisation non appliqué (carte son choisie inaccessible à Web Audio). */
+function isNormBoostBlocked(cartEl) {
+  return cartEl.normalize && cartEl.normGain > 1 && !cartEl._mediaGain;
+}
+
+/**
+ * Un élément <audio> ne peut pas dépasser volume = 1. Pour amplifier un
+ * fichier trop faible, on le fait passer (une fois pour toutes, c'est
+ * irréversible côté navigateur) par le contexte Web Audio partagé.
+ */
+function ensureMediaRoute(cartEl) {
+  if (cartEl._mediaGain) return;
+  const ctx = getAudioCtx();
+  try {
+    const src  = ctx.createMediaElementSource(cartEl.audio);
+    const gain = ctx.createGain();
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    cartEl._mediaSrc  = src;
+    cartEl._mediaGain = gain;
+    // La sortie se fait désormais via le contexte : on y applique la carte son choisie.
+    if (selectedOutputDeviceId && selectedOutputDeviceId !== 'default'
+        && typeof ctx.setSinkId === 'function') {
+      ctx.setSinkId(selectedOutputDeviceId).catch(() => {});
+    }
+  } catch (e) {
+    console.warn('[NORM] Routage Web Audio impossible, boost limité à 0 dB', e);
+  }
+}
+
+/**
+ * Loudness intégré (LUFS) d'un AudioBuffer selon ITU-R BS.1770-4 / EBU R128 :
+ * pondération K, blocs de 400 ms (recouvrement 75 %), porte absolue -70 LUFS
+ * puis porte relative -10 LU. Retourne aussi la crête échantillon (linéaire).
+ * @param {AudioBuffer} buf
+ * @returns {{ lufs: number, peak: number }}
+ */
+function measureLoudness(buf) {
+  const rate = buf.sampleRate;
+  const nCh  = buf.numberOfChannels;
+
+  // Coefficients du filtre K (formules de libebur128, valables à tout taux)
+  let f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;
+  let K  = Math.tan(Math.PI * f0 / rate);
+  const Vh = Math.pow(10, G / 20), Vb = Math.pow(Vh, 0.4996667741545416);
+  let a0 = 1 + K / Q + K * K;
+  const pb0 = (Vh + Vb * K / Q + K * K) / a0, pb1 = 2 * (K * K - Vh) / a0,
+        pb2 = (Vh - Vb * K / Q + K * K) / a0;
+  const pa1 = 2 * (K * K - 1) / a0, pa2 = (1 - K / Q + K * K) / a0;
+  f0 = 38.13547087602444; Q = 0.5003270373238773;
+  K  = Math.tan(Math.PI * f0 / rate);
+  a0 = 1 + K / Q + K * K;
+  const ra1 = 2 * (K * K - 1) / a0, ra2 = (1 - K / Q + K * K) / a0;
+
+  // Pondération des canaux (5.1 : LFE exclu, surround +1.5 dB)
+  const weights = Array.from({ length: nCh }, (_, c) =>
+    nCh >= 6 ? (c === 3 ? 0 : c >= 4 ? 1.41 : 1) : 1);
+
+  // Énergie filtrée par segments de 100 ms (un bloc = 4 segments)
+  const seg   = Math.max(1, Math.round(rate * 0.1));
+  const nSeg  = Math.ceil(buf.length / seg);
+  const segE  = new Float64Array(nSeg); // somme pondérée des carrés
+  let peak = 0;
+
+  for (let c = 0; c < nCh; c++) {
+    const x = buf.getChannelData(c);
+    const w = weights[c];
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0, z1 = 0, z2 = 0;
+    for (let i = 0; i < x.length; i++) {
+      const xi = x[i];
+      const a = xi < 0 ? -xi : xi;
+      if (a > peak) peak = a;
+      if (!w) continue;
+      // Étage 1 : high-shelf
+      const y = pb0 * xi + pb1 * x1 + pb2 * x2 - pa1 * y1 - pa2 * y2;
+      x2 = x1; x1 = xi;
+      // Étage 2 : high-pass (b = 1, -2, 1)
+      const z = y - 2 * y1 + y2 - ra1 * z1 - ra2 * z2;
+      y2 = y1; y1 = y;
+      z2 = z1; z1 = z;
+      segE[(i / seg) | 0] += w * z * z;
+    }
+  }
+
+  const toLufs = ms => -0.691 + 10 * Math.log10(ms);
+  const blocks = [];
+  if (nSeg < 4) {
+    // Fichier < 400 ms : un seul bloc sur toute la durée
+    let sum = 0; for (let i = 0; i < nSeg; i++) sum += segE[i];
+    blocks.push(sum / buf.length);
+  } else {
+    for (let j = 0; j + 4 <= nSeg; j++) {
+      const len = Math.min(4 * seg, buf.length - j * seg);
+      blocks.push((segE[j] + segE[j + 1] + segE[j + 2] + segE[j + 3]) / len);
+    }
+  }
+
+  const gated = (arr, thr) => arr.filter(ms => ms > 0 && toLufs(ms) > thr);
+  const mean  = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
+  const abs   = gated(blocks, -70);
+  if (!abs.length) return { lufs: -Infinity, peak };
+  const rel   = gated(abs, toLufs(mean(abs)) - 10);
+  return { lufs: toLufs(mean(rel.length ? rel : abs)), peak };
+}
+
+/** Remet la normalisation d'une cartouche à zéro (changement de fichier, vidage). */
+function resetNormalization(cartEl) {
+  cartEl.normalize = false;
+  cartEl.loudness  = null;
+  cartEl.normPeak  = null;
+  cartEl.normGain  = null;
+  cartEl.normLimited = false;
+  cartEl._normPending = null;
+  applyCartGainLive(cartEl);
+  updateNormBadge(cartEl);
+}
+
+/**
+ * Active / désactive la normalisation à -23 LUFS d'une cartouche.
+ * La mesure n'est faite qu'une fois par fichier (gardée en cache).
+ * @param {HTMLElement} cartEl
+ * @param {boolean} on
+ * @returns {Promise<boolean>} true si la normalisation est effective
+ */
+async function setCartNormalization(cartEl, on) {
+  if (!on) {
+    cartEl.normalize = false;
+    cartEl._normPending = null;
+    applyCartGainLive(cartEl);
+    updateNormBadge(cartEl);
+    scheduleAutoSave();
+    return false;
+  }
+  const file = cartEl.file;
+  if (!file) return false;
+
+  cartEl.normalize = true;
+  if (typeof cartEl.normGain !== 'number') {
+    const token = {};
+    cartEl._normPending = token;
+    updateNormBadge(cartEl);   // affiche « … » pendant l'analyse
+    try {
+      // Le buffer décodé est produit par assignFile() ; on l'attend si besoin.
+      if (!cartEl.audioBuffer && cartEl._decodePromise) await cartEl._decodePromise;
+      let buf = cartEl.file === file ? cartEl.audioBuffer : null;
+      if (!buf) buf = (await generateWaveform(file)).audioBuffer;
+      if (!buf) throw new Error('décodage impossible');
+      await new Promise(r => setTimeout(r, 0)); // laisse le badge s'afficher
+      const { lufs, peak } = measureLoudness(buf);
+      // Fichier changé / normalisation annulée pendant l'analyse : on abandonne.
+      if (cartEl._normPending !== token || cartEl.file !== file) return false;
+      cartEl._normPending = null;
+      if (!isFinite(lufs)) throw new Error('fichier silencieux');
+      let gain = Math.pow(10, (NORM_TARGET_LUFS - lufs) / 20);
+      const maxGain = peak > 0 ? Math.pow(10, NORM_MAX_PEAK_DB / 20) / peak : gain;
+      cartEl.normLimited = gain > maxGain && gain > 1;
+      if (cartEl.normLimited) gain = Math.max(1, maxGain);
+      cartEl.loudness = lufs;
+      cartEl.normPeak = peak;
+      cartEl.normGain = gain;
+    } catch (e) {
+      if (cartEl._normPending === token) cartEl._normPending = null;
+      if (cartEl.file === file) {
+        cartEl.normalize = false;
+        updateNormBadge(cartEl);
+        alert(`Normalisation impossible : ${e.message}`);
+      }
+      return false;
+    }
+  }
+  if (!cartEl.normalize || cartEl.file !== file) return false;
+  // Boost (> 0 dB) : passage par Web Audio, seulement si le contexte peut sortir
+  // sur la carte son choisie. Sinon on n'amplifie pas (gain plafonné à 0 dB
+  // par nativeVolume) plutôt que de sortir sur la mauvaise carte son.
+  if (cartEl.normGain > 1 && canRouteToSelectedOutput()) ensureMediaRoute(cartEl);
+  applyCartGainLive(cartEl);
+  updateNormBadge(cartEl);
   scheduleAutoSave();
+  return true;
+}
+
+/** Badge « -23 » (ou « … » pendant l'analyse) sur la cartouche normalisée. */
+function updateNormBadge(cartEl) {
+  let badge = cartEl.querySelector('.norm-badge');
+  if (!cartEl.normalize) { if (badge) badge.remove(); return; }
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.className = 'norm-badge';
+    cartEl.appendChild(badge);
+  }
+  if (cartEl._normPending) {
+    badge.textContent = 'LUFS…';
+    badge.title = 'Analyse du loudness en cours';
+  } else {
+    badge.textContent = `${NORM_TARGET_LUFS} LUFS`;
+    const db = 20 * Math.log10(cartEl.normGain || 1);
+    const blocked = isNormBoostBlocked(cartEl);
+    badge.title = `Mesuré : ${cartEl.loudness.toFixed(1)} LUFS · gain ${db >= 0 ? '+' : ''}${db.toFixed(1)} dB` +
+      (cartEl.normLimited ? ' (limité pour éviter l\'écrêtage)' : '') +
+      (blocked ? '\nAmplification non appliquée : ce navigateur ne peut pas amplifier vers la carte son choisie (gain plafonné à 0 dB).' : '');
+  }
+  badge.classList.toggle('limited', !!cartEl.normLimited || isNormBoostBlocked(cartEl));
 }
 
 /**
@@ -274,7 +616,9 @@ function playPauseOrReset(cartEl) {
 
   if (!isPlaying) {
     // === DÉMARRAGE ===
+    cancelFade(cartEl);
     if (!mixMode) stopAllExcept(cartEl);
+    cartEl._startedAt = performance.now(); // pour la vue décompte
     if (audio.loop && cartEl.audioBuffer) {
       // Boucle gapless via Web Audio API
       startGaplessLoop(cartEl);
@@ -284,7 +628,7 @@ function playPauseOrReset(cartEl) {
         const cueInTime = cartEl.cueIn * audio.duration;
         if (audio.currentTime < cueInTime) audio.currentTime = cueInTime;
       }
-      audio.volume = getCartVolume(cartEl);
+      audio.volume = nativeVolume(cartEl);
       audio.play();
     }
     cartEl.classList.add('playing');
@@ -504,17 +848,79 @@ function resetProgress(cartEl) {
    ============================================================= */
 
 /**
- * Open the hidden file picker and call `cb` with the selected File.
- * @param {function(File):void} cb
+ * Open the hidden file picker and call `cb` with the selected Files
+ * (array, possibly several: the picker accepts multiple selection).
+ * @param {function(File[]):void} cb
  */
-function pickFile(cb) {
+function pickFiles(cb) {
   const picker = document.getElementById('filePicker');
   picker.value = '';
   picker.onchange = () => {
-    const f = picker.files[0];
-    if (f) cb(f);
+    const files = Array.from(picker.files || []);
+    if (files.length) cb(files);
   };
   picker.click();
+}
+
+/**
+ * Import one or several files into consecutive carts, starting at `startCart`.
+ * Files are sorted by name (natural order: "2 - x" before "10 - y"), since
+ * neither the OS picker nor drag & drop guarantee a meaningful order.
+ * If any cart of the series already holds a file, the user is asked to
+ * confirm before anything is overwritten.
+ * @param {HTMLElement} startCart
+ * @param {File[]} files
+ */
+function assignFiles(startCart, files) {
+  const audioFiles = files.filter(f =>
+    (f.type && f.type.startsWith('audio/')) ||
+    /\.(mp3|wav|ogg|oga|opus|m4a|aac|flac|webm|aif|aiff)$/i.test(f.name)
+  );
+  if (!audioFiles.length) return;
+
+  // Fichier unique : comportement historique, sans avertissement.
+  if (audioFiles.length === 1) {
+    assignFile(startCart, audioFiles[0]);
+    return;
+  }
+
+  audioFiles.sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  );
+
+  const carts = Array.from(document.querySelectorAll('.cart'))
+    .sort((a, b) => a.dataset.idx - b.dataset.idx);
+  const startIdx = +startCart.dataset.idx;
+  const targets  = carts.slice(startIdx, startIdx + audioFiles.length);
+  const dropped  = audioFiles.length - targets.length;
+
+  const occupied = targets.filter(c => c.file || c.audio.src);
+  const warnings = [];
+  if (occupied.length) {
+    const names = occupied.map(c =>
+      `  • ${+c.dataset.idx + 1} – ${c.querySelector('.label').textContent}` +
+      (c.classList.contains('playing') ? ' (EN LECTURE)' : '')
+    ).join('\n');
+    warnings.push(
+      `${occupied.length} cartouche(s) de la série contien${occupied.length > 1 ? 'nent' : 't'} déjà un son et ser${occupied.length > 1 ? 'ont' : 'a'} remplacée(s) :\n${names}`
+    );
+  }
+  if (dropped > 0) {
+    warnings.push(
+      `Pas assez de cartouches : ${dropped} fichier(s) sur ${audioFiles.length} ne ser${dropped > 1 ? 'ont' : 'a'} pas importé(s).`
+    );
+  }
+  if (warnings.length &&
+      !confirm(`Import de ${audioFiles.length} fichiers à partir de la cartouche ${startIdx + 1}.\n\n` +
+               warnings.join('\n\n') + '\n\nContinuer ?')) {
+    return;
+  }
+
+  targets.forEach((cart, i) => {
+    // Arrête net une cartouche en cours de lecture avant remplacement.
+    hardStopCart(cart);
+    assignFile(cart, audioFiles[i]);
+  });
 }
 
 /**
@@ -525,6 +931,7 @@ function pickFile(cb) {
  *        d'une config : le nom personnalisé prime sur le nom de fichier).
  */
 function assignFile(cartEl, file, keepLabel = false) {
+  cancelFade(cartEl);
   cartEl.file = file;
   cartEl.classList.remove('empty');
   if (cartEl.objectURL) URL.revokeObjectURL(cartEl.objectURL);
@@ -541,6 +948,10 @@ function assignFile(cartEl, file, keepLabel = false) {
   cartEl.waveformData  = null;
   cartEl.audioBuffer   = null;
 
+  // Nouveau fichier : la normalisation (mesure et gain) ne vaut plus.
+  resetNormalization(cartEl);
+  delete cartEl._startedAt;   // la vue décompte ne doit pas afficher ce nouveau fichier comme « dernier lancé »
+
   // Applique la sortie audio sélectionnée AVANT de lancer le chargement, pour
   // ne pas interrompre la sélection de ressource de l'élément audio.
   if (selectedOutputDeviceId && 'setSinkId' in HTMLAudioElement.prototype) {
@@ -551,7 +962,7 @@ function assignFile(cartEl, file, keepLabel = false) {
 
   refreshCartTime(cartEl);  // efface l'affichage précédent en attendant
 
-  generateWaveform(file).then(({ waveform, audioBuffer }) => {
+  cartEl._decodePromise = generateWaveform(file).then(({ waveform, audioBuffer }) => {
     if (cartEl.file !== file) return;
     cartEl.waveformData = waveform;
     cartEl.audioBuffer  = audioBuffer;
@@ -570,6 +981,7 @@ function assignFile(cartEl, file, keepLabel = false) {
  * @param {HTMLElement} cartEl
  */
 function clearCart(cartEl) {
+  cancelFade(cartEl);
   // Arrêt de la boucle gapless si active
   if (cartEl._glActive) stopGaplessLoop(cartEl);
   if (cartEl._glSource) { try { cartEl._glSource.stop(); } catch(_) {} cartEl._glSource = null; }
@@ -586,6 +998,9 @@ function clearCart(cartEl) {
   cartEl.cueIn  = null;
   cartEl.cueOut = null;
   cartEl.userVolume = 1;
+  cartEl._decodePromise = null;
+  resetNormalization(cartEl);
+  delete cartEl._startedAt;
   cartEl.classList.remove('playing', 'blinking', 'loop');
   cartEl.classList.add('empty');
   const idx = +cartEl.dataset.idx;
@@ -595,6 +1010,22 @@ function clearCart(cartEl) {
   cartEl.style.background = '';
   updateCueBadge(cartEl);
   scheduleAutoSave();
+}
+
+/**
+ * Arrêt immédiat (sans fondu) d'une cartouche, position remise au cue-in.
+ * @param {HTMLElement} cartEl
+ */
+function hardStopCart(cartEl) {
+  const wasPlaying = isCartPlaying(cartEl) || cartEl.classList.contains('playing');
+  cancelFade(cartEl);
+  if (cartEl._glSource || cartEl._glActive) stopGaplessLoop(cartEl);
+  if (!cartEl.audio.paused) cartEl.audio.pause();
+  if (!wasPlaying) return;
+  cartEl.classList.remove('playing', 'blinking');
+  restoreCartLED(cartEl);
+  resetProgress(cartEl);
+  broadcastState(+cartEl.dataset.idx, false, 0, cartEl.querySelector('.time').textContent, cartEl.style.background || '');
 }
 
 /** Clear all carts after user confirmation. */
@@ -665,9 +1096,9 @@ function buildContextMenu(cartEl) {
 
   // Add file button
   const btnFile = document.createElement('button');
-  btnFile.textContent = '🎵 Ajouter un fichier…';
+  btnFile.textContent = '🎵 Ajouter un ou plusieurs fichiers…';
   btnFile.onclick = () => {
-    if (cartEl) pickFile(f => assignFile(cartEl, f));
+    if (cartEl) pickFiles(files => assignFiles(cartEl, files));
     hideCtxMenu();
   };
   menu.appendChild(btnFile);
@@ -705,25 +1136,47 @@ function buildContextMenu(cartEl) {
   if (isLoop) btnLoop.classList.add('active');
   btnLoop.onclick = () => {
     if (cartEl) {
-      const wasGapless = cartEl._glActive;
       cartEl.audio.loop = !cartEl.audio.loop;
       cartEl.classList.toggle('loop', cartEl.audio.loop);
-
-      // Si on désactive la boucle pendant une lecture gapless, bascule en natif
-      if (wasGapless && !cartEl.audio.loop) {
-        const pos = glCurrentTime(cartEl);
-        fadeOutGaplessLoop(cartEl, () => {
-          stopGaplessLoop(cartEl);
-          if (cartEl.audio.duration) cartEl.audio.currentTime = pos;
-          cartEl.audio.volume = getCartVolume(cartEl);
-          cartEl.audio.play();
-        });
+      // Bascule immédiate du moteur si la cartouche joue (et n'est pas en fondu
+      // d'arrêt : dans ce cas le fondu va à son terme, rien à basculer).
+      if (!cartEl.audio.loop && cartEl._glActive && !cartEl._glFadeTimer) {
+        handoverGaplessToNative(cartEl);
+      } else if (cartEl.audio.loop && !cartEl.audio.paused && !cartEl.audio._fadeTimer
+                 && cartEl.audioBuffer) {
+        handoverNativeToGapless(cartEl);
       }
       scheduleAutoSave();
     }
     hideCtxMenu();
   };
   menu.appendChild(btnLoop);
+
+  // Normalisation -23 LUFS (on/off) — désactivée si la cartouche est vide
+  const hasAudio = !!(cartEl && cartEl.file);
+  const isNorm   = hasAudio && cartEl.normalize;
+  const btnNorm  = document.createElement('button');
+  btnNorm.textContent = isNorm
+    ? `📏 Désactiver normalisation (${NORM_TARGET_LUFS} LUFS)`
+    : `📏 Normaliser à ${NORM_TARGET_LUFS} LUFS`;
+  if (isNorm) {
+    btnNorm.classList.add('active');
+    if (typeof cartEl.loudness === 'number') {
+      const db = 20 * Math.log10(cartEl.normGain || 1);
+      btnNorm.title = `Mesuré : ${cartEl.loudness.toFixed(1)} LUFS · gain ${db >= 0 ? '+' : ''}${db.toFixed(1)} dB`;
+    }
+  }
+  if (!hasAudio) {
+    btnNorm.disabled = true;
+    btnNorm.style.opacity = '0.4';
+    btnNorm.style.cursor = 'not-allowed';
+  } else {
+    btnNorm.onclick = () => {
+      hideCtxMenu();
+      setCartNormalization(cartEl, !cartEl.normalize);
+    };
+  }
+  menu.appendChild(btnNorm);
 
   // Cue editor — toujours visible, désactivé si aucun fichier sur la cartouche
   const hasFile = !!(cartEl && cartEl.file);
@@ -847,6 +1300,7 @@ async function saveConfig() {
       cueIn:  c.cueIn  ?? null,
       cueOut: c.cueOut ?? null,
       volume: c.userVolume ?? 1,
+      normalize: !!c.normalize,
       dataUrl,
     });
   }
@@ -857,7 +1311,8 @@ async function saveConfig() {
   a.href = url;
   a.download = 'cartwall-config.json';
   a.click();
-  URL.revokeObjectURL(url);
+  // Révocation différée : immédiate, elle peut annuler le téléchargement (Safari).
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** Load a saved palette JSON file. */
@@ -870,6 +1325,8 @@ function loadConfig(e) {
       const data = JSON.parse(reader.result);
       if (!Array.isArray(data) || data.length !== NB_CARTS) throw new Error('invalid');
       const carts = document.querySelectorAll('.cart');
+      // Arrêt net de tout ce qui joue avant de remplacer les fichiers.
+      carts.forEach(hardStopCart);
       for (let i = 0; i < data.length; i++) {
         const el = carts[i];
         const cfg = data[i];
@@ -890,9 +1347,11 @@ function loadConfig(e) {
         el.cueIn  = cfg.cueIn  ?? null;
         el.cueOut = cfg.cueOut ?? null;
         el.userVolume = cfg.volume ?? 1;
+        if (cfg.normalize && el.file) setCartNormalization(el, true);
         refreshCartTime(el); // les cue points viennent d'être appliqués
         updateShortcutBadge(el);
         updateCueBadge(el);
+        broadcastCartMeta(el); // une fois loop / cue / volume restaurés
       }
       if (data.some(cfg => cfg.midiNote) && !midiAccess) await initMidi();
       updateAllLaunchpadLEDs();
@@ -930,6 +1389,7 @@ async function autoSave() {
     cueIn:      c.cueIn     ?? null,
     cueOut:     c.cueOut    ?? null,
     volume:     c.userVolume ?? 1,
+    normalize:  !!c.normalize,
     file:       c.file      || null,  // File extends Blob — stored natively
     fileName:   c.file ? c.file.name : null,
     fileType:   c.file ? c.file.type : null,
@@ -941,11 +1401,49 @@ async function autoSave() {
       tx.objectStore('config').put(data, 'latest');
       tx.oncomplete = res;
       tx.onerror    = e => rej(e.target.error);
+      // Un dépassement de quota avorte la transaction (sans toujours passer
+      // par onerror) : sans ce gestionnaire, la promesse ne se résolvait jamais.
+      tx.onabort    = () => rej(tx.error || new DOMException('Transaction annulée', 'AbortError'));
     });
     db.close();
+    _autoSaveWarned = false;   // ça refonctionne : on pourra re-prévenir plus tard
   } catch (err) {
     console.warn('[CartWall] autosave failed:', err);
+    if (!_autoSaveWarned) {
+      _autoSaveWarned = true;
+      const quota = err && (err.name === 'QuotaExceededError' ||
+                            /quota/i.test(err.message || ''));
+      showToast(quota
+        ? '⚠️ Sauvegarde automatique impossible : l\u2019espace de stockage du navigateur est plein (fichiers trop volumineux). Utilisez Menu → 💾 Sauvegarder pour garder votre palette.'
+        : '⚠️ Sauvegarde automatique impossible. Utilisez Menu → 💾 Sauvegarder pour garder votre palette.',
+        'warn', 10000);
+    }
   }
+}
+
+/** Évite de répéter l'avertissement d'échec de sauvegarde à chaque changement. */
+let _autoSaveWarned = false;
+
+/**
+ * Message non bloquant en bas de l'écran (un alert() figerait l'appli en direct).
+ * @param {string} msg
+ * @param {'info'|'warn'} [type]
+ * @param {number} [ms]  durée d'affichage
+ */
+function showToast(msg, type = 'info', ms = 6000) {
+  let box = document.getElementById('toastBox');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'toastBox';
+    document.body.appendChild(box);
+  }
+  const t = document.createElement('div');
+  t.className = `toast toast-${type}`;
+  t.textContent = msg;
+  t.title = 'Cliquer pour fermer';
+  t.onclick = () => t.remove();
+  box.appendChild(t);
+  setTimeout(() => t.remove(), ms);
 }
 
 /** Debounce multiple rapid changes into a single IndexedDB write. */
@@ -985,6 +1483,7 @@ async function autoLoad() {
     if (cfg.file) {
       const f = new File([cfg.file], cfg.fileName || 'audio', { type: cfg.fileType || '' });
       assignFile(el, f, true); // le libellé vient déjà de la config
+      if (cfg.normalize) setCartNormalization(el, true);
     }
     el.audio.loop = !!cfg.loop;
     el.classList.toggle('loop', !!cfg.loop);
@@ -1400,6 +1899,7 @@ function startKeyCapture(cartEl) {
       document.removeEventListener('keydown', capture, true);
       delete cartEl.shortcut;
       updateShortcutBadge(cartEl);
+      scheduleAutoSave();
     }
   );
 
@@ -1724,6 +2224,7 @@ async function startMidiCapture(cartEl) {
         clearLaunchpadLED(cartEl.midiNote.note);
         delete cartEl.midiNote;
         updateShortcutBadge(cartEl);
+        scheduleAutoSave();
       }
     }
   );
@@ -1741,9 +2242,9 @@ async function startMidiCapture(cartEl) {
 async function generateWaveform(file, samples = 700) {
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const audioBuffer = await tempCtx.decodeAudioData(arrayBuffer);
-    tempCtx.close();
+    // Contexte partagé : créer un AudioContext par fichier sature le
+    // navigateur lors d'un import multiple (le décodage finit par échouer).
+    const audioBuffer = await getAudioCtx().decodeAudioData(arrayBuffer);
     const rawData = audioBuffer.getChannelData(0);
     const blockSize = Math.floor(rawData.length / samples);
     const data = new Float32Array(samples);
@@ -1880,7 +2381,7 @@ function drawCueWaveform(canvas, waveform, progressPct, cueInPct, cueOutPct) {
  * Open the Cue editor modal for a cart element.
  */
 function openCueModal(cartEl) {
-  const dur = cartEl.audio.duration || 0;
+  const dur = getCartDuration(cartEl); // repli sur audioBuffer si loadedmetadata tarde
   document.querySelector('.cue-overlay')?.remove();
 
   let cueIn  = cartEl.cueIn  ?? null;
@@ -2150,9 +2651,12 @@ async function applyOutputDevice(deviceId, label) {
   document.querySelectorAll('.cart').forEach(cart => {
     if (cart.audio) promises.push(cart.audio.setSinkId(deviceId).catch(() => {}));
   });
-  // Routage du contexte Web Audio (gapless loop) — Chrome 110+
+  // Routage du contexte Web Audio (gapless loop, normalisation amplifiée) — Chrome 110+
   if (_sharedAudioCtx && typeof _sharedAudioCtx.setSinkId === 'function') {
     promises.push(_sharedAudioCtx.setSinkId(deviceId).catch(() => {}));
+  } else if (!canRouteToSelectedOutput() &&
+             Array.from(document.querySelectorAll('.cart')).some(c => c._mediaGain)) {
+    showToast('⚠️ Des cartouches normalisées avec amplification resteront sur la sortie par défaut avec ce navigateur. Rechargez la page pour les basculer sur la nouvelle carte son (sans amplification).', 'warn', 12000);
   }
   await Promise.all(promises);
   // Met à jour le libellé du bouton
@@ -2286,10 +2790,414 @@ async function openAudioOutputPanel(anchorBtn) {
 }
 
 /* =============================================================
+   11. VUE DÉCOMPTE  (fenêtre externe : 2nd écran / co-animateur)
+   Affiche le décompte du son en cours (ou du dernier démarré) et
+   une forme d'onde (mauve du site) qui défile pour voir venir la fin.
+   La fenêtre est pilotée depuis cette page (même origine) ; sa boucle
+   d'animation tourne dans la fenêtre elle-même, donc reste fluide
+   même si la fenêtre principale est en arrière-plan.
+   ============================================================= */
+
+const COUNTDOWN_BINS_PER_SEC = 100;   // résolution de la forme d'onde défilante
+const COUNTDOWN_WARN_SEC     = 15;    // orange
+const COUNTDOWN_ALERT_SEC    = 5;     // rouge clignotant (comme les cartouches)
+
+let countdownWin = null;
+/** Cache des formes d'onde, par AudioBuffer (invalidé avec le buffer). */
+const _waveCache = new WeakMap();
+
+function isCartPlaying(cart) {
+  return !!(cart._glActive || (cart.audio && !cart.audio.paused));
+}
+
+/**
+ * Cartouche à afficher : la dernière démarrée parmi celles en lecture,
+ * sinon la dernière démarrée tout court (si elle a encore un fichier).
+ */
+function pickCountdownCart() {
+  const carts = Array.from(document.querySelectorAll('.cart')).filter(c => c.file && c._startedAt);
+  const byRecent = (a, b) => b._startedAt - a._startedAt;
+  const playing = carts.filter(isCartPlaying).sort(byRecent);
+  return playing[0] || carts.sort(byRecent)[0] || null;
+}
+
+/**
+ * Analyse un AudioBuffer en tranches de 10 ms : crête (max des canaux).
+ * Résultat gardé en cache par buffer.
+ */
+function computeWavePeaks(buf) {
+  let res = _waveCache.get(buf);
+  if (res) return res;
+  const bin  = Math.max(1, Math.round(buf.sampleRate / COUNTDOWN_BINS_PER_SEC));
+  const n    = Math.ceil(buf.length / bin);
+  const peak = new Float32Array(n);
+  let maxPeak = 0;
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const x = buf.getChannelData(c);
+    for (let b = 0; b < n; b++) {
+      const end = Math.min(buf.length, (b + 1) * bin);
+      let p = peak[b];
+      for (let k = b * bin; k < end; k++) {
+        const a = x[k] < 0 ? -x[k] : x[k];
+        if (a > p) p = a;
+      }
+      peak[b] = p;
+      if (p > maxPeak) maxPeak = p;
+    }
+  }
+  res = { peak, n, maxPeak: maxPeak || 1 };
+  _waveCache.set(buf, res);
+  return res;
+}
+
+/** Couleur de la forme d'onde : le mauve du site (--accent). */
+function waveColor(alpha) {
+  return `rgba(99,102,241,${alpha})`;
+}
+
+/** Temps restant formaté : M:SS, avec dixièmes sous 10 s. */
+function formatCountdown(rem) {
+  if (!isFinite(rem)) return '--:--';
+  if (rem < 10) {
+    const t = Math.ceil(rem * 10) / 10;
+    return `0:0${t.toFixed(1)}`.replace(/^0:0(\d\d)/, '0:$1');
+  }
+  const s = Math.ceil(rem);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+const COUNTDOWN_CSS = `
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #111114; color: #fafafa;
+    font-family: 'Inter', system-ui, sans-serif; overflow: hidden; user-select: none; }
+  body { display: flex; flex-direction: column; padding: 2vh 2.5vw; gap: 1.6vh; }
+  .top { display: flex; align-items: center; gap: 12px; font-size: clamp(12px, 1.8vh, 18px); color: #a1a1aa; }
+  .top .brand { font-weight: 600; }
+  .top .spacer { flex: 1; }
+  .top .clock { font-variant-numeric: tabular-nums; font-weight: 700; color: #d4d4d8; font-size: 1.3em; }
+  .top button { background: #26262b; color: #d4d4d8; border: 1px solid #3f3f46; border-radius: 6px;
+    padding: 4px 10px; font: inherit; cursor: pointer; }
+  .top button:hover { background: #3a3a42; }
+  .head { display: flex; align-items: center; gap: 1.2vw; min-height: 0; }
+  .num { flex-shrink: 0; min-width: 2.2em; text-align: center; font-weight: 800;
+    font-size: clamp(16px, 3.4vh, 40px); padding: .15em .4em; border-radius: 8px; background: #303037; }
+  .title { flex: 1; font-weight: 700; font-size: clamp(18px, 5vh, 64px); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  .state { flex-shrink: 0; font-weight: 700; font-size: clamp(11px, 2vh, 22px); padding: .3em .8em;
+    border-radius: 999px; background: #303037; color: #a1a1aa; letter-spacing: .06em; }
+  .state.playing { background: #16a34a; color: #fff; }
+  .state.loop { background: #6366f1; color: #fff; }
+  .main { display: flex; align-items: flex-end; justify-content: space-between; gap: 2vw; }
+  .remain { font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -0.04em; line-height: .9;
+    font-size: clamp(56px, 24vh, 320px); color: #fafafa; transition: color .2s; }
+  .remain.warn { color: #f59e0b; }
+  .remain.alert { color: #ef4444; animation: cdblink 1s steps(1) infinite; }
+  @keyframes cdblink { 50% { opacity: .35; } }
+  .times { text-align: right; font-variant-numeric: tabular-nums; color: #a1a1aa;
+    font-size: clamp(13px, 2.6vh, 30px); line-height: 1.5; }
+  .times b { color: #e4e4e7; font-weight: 700; }
+  .wave { position: relative; flex: 1; min-height: 80px; background: #18181c; border-radius: 10px; overflow: hidden; }
+  .wave canvas, .overview canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .overview { position: relative; height: clamp(28px, 6vh, 70px); background: #18181c; border-radius: 8px; overflow: hidden; }
+  .others { font-size: clamp(12px, 2vh, 22px); color: #a1a1aa; min-height: 1.4em; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  .others span { color: #e4e4e7; font-weight: 600; margin-right: 1.2em; font-variant-numeric: tabular-nums; }
+  .empty-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #71717a; font-size: clamp(14px, 3vh, 32px); }
+`;
+
+const COUNTDOWN_HTML = `
+  <div class="top">
+    <span class="brand">RadioTools · Cartwall — Vue décompte</span>
+    <span class="spacer"></span>
+    <button data-act="zoomin"  title="Zoom avant (touche +)">＋</button>
+    <button data-act="zoomout" title="Zoom arrière (touche −)">－</button>
+    <span class="zoom"></span>
+    <button data-act="fs" title="Plein écran (double-clic / touche F)">⛶ Plein écran</button>
+    <span class="clock"></span>
+  </div>
+  <div class="head">
+    <div class="num">–</div>
+    <div class="title">Aucun son démarré</div>
+    <div class="state">ARRÊTÉ</div>
+  </div>
+  <div class="main">
+    <div class="remain">--:--</div>
+    <div class="times">Écoulé <b class="elapsed">--:--</b><br>Durée <b class="total">--:--</b></div>
+  </div>
+  <div class="wave"><canvas></canvas><div class="empty-msg"></div></div>
+  <div class="overview"><canvas></canvas></div>
+  <div class="others"></div>
+`;
+
+/** Ouvre (ou ramène au premier plan) la fenêtre de décompte. */
+function openCountdownWindow() {
+  if (countdownWin && !countdownWin.closed) { countdownWin.focus(); return; }
+  const w = window.open('', 'cartwall-countdown', 'popup,width=1000,height=600');
+  if (!w) {
+    alert('La fenêtre de décompte a été bloquée par le navigateur. Autorisez les fenêtres pop-up pour ce site.');
+    return;
+  }
+  countdownWin = w;
+  const d = w.document;
+  d.open();
+  d.write('<!DOCTYPE html><html lang="fr"><head><meta charset="UTF-8"><title>Cartwall – Vue décompte</title></head><body></body></html>');
+  d.close();
+  const font = d.createElement('link');
+  font.rel = 'stylesheet';
+  font.href = 'https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap';
+  d.head.appendChild(font);
+  const icon = d.createElement('link');
+  icon.rel = 'icon'; icon.href = new URL('favicon.png', location.href).href;
+  d.head.appendChild(icon);
+  const style = d.createElement('style');
+  style.textContent = COUNTDOWN_CSS;
+  d.head.appendChild(style);
+  d.body.innerHTML = COUNTDOWN_HTML;
+  runCountdownView(w);
+}
+
+/** Boucle de rendu de la vue décompte (tourne dans la fenêtre externe). */
+function runCountdownView(w) {
+  const d = w.document;
+  const $ = sel => d.querySelector(sel);
+  const el = {
+    num: $('.num'), title: $('.title'), state: $('.state'), remain: $('.remain'),
+    elapsed: $('.elapsed'), total: $('.total'), others: $('.others'),
+    clock: $('.clock'), zoom: $('.zoom'), empty: $('.empty-msg'),
+    wave: $('.wave canvas'), over: $('.overview canvas'),
+  };
+  const view = { windowSec: 15 };
+  const ZOOMS = [5, 10, 15, 20, 30, 45, 60];
+
+  const toggleFs = () => {
+    if (d.fullscreenElement) d.exitFullscreen();
+    else d.documentElement.requestFullscreen().catch(() => {});
+  };
+  const zoom = dir => {
+    const i = ZOOMS.indexOf(view.windowSec);
+    view.windowSec = ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + dir))];
+  };
+  d.addEventListener('click', e => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'fs') toggleFs();
+    else if (act === 'zoomin') zoom(-1);
+    else if (act === 'zoomout') zoom(1);
+  });
+  d.addEventListener('dblclick', toggleFs);
+  d.addEventListener('keydown', e => {
+    if (e.key === 'f' || e.key === 'F') toggleFs();
+    else if (e.key === '+' || e.key === '=') zoom(-1);
+    else if (e.key === '-' || e.key === '_') zoom(1);
+  });
+
+  // Lissage de la position : audio.currentTime n'avance que par paliers
+  // dans certains navigateurs ; on interpole entre deux mises à jour.
+  let lastCart = null, lastRaw = -1, lastRawWall = 0;
+  function smoothTime(cart, raw, playing) {
+    const now = w.performance.now();
+    if (cart !== lastCart || raw !== lastRaw || !playing) {
+      lastCart = cart; lastRaw = raw; lastRawWall = now;
+      return raw;
+    }
+    return raw + Math.min(0.3, (now - lastRawWall) / 1000);
+  }
+
+  function fitCanvas(c) {
+    const dpr = w.devicePixelRatio || 1;
+    const W = Math.max(1, Math.round(c.clientWidth * dpr));
+    const H = Math.max(1, Math.round(c.clientHeight * dpr));
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+    return { W, H, dpr };
+  }
+
+  function drawWave(cart, sp, t, dur, ls, le, loop, rem) {
+    const c = el.wave, { W, H, dpr } = fitCanvas(c), g = c.getContext('2d');
+    g.clearRect(0, 0, W, H);
+    const headX = Math.round(W * 0.25);
+    const secPerPx = view.windowSec / W;
+    const tStart = t - headX * secPerPx;
+    const mid = H / 2, amp = H * 0.46 / sp.maxPeak;
+    const ll = Math.max(0.001, le - ls);
+
+    for (let x = 0; x < W; x++) {
+      let tx  = tStart + x * secPerPx;
+      let tx2 = tx + secPerPx;
+      if (loop && tx > le) { const o = (tx - ls) % ll; tx = ls + o; tx2 = tx + secPerPx; }
+      if (tx < 0 || tx >= dur) continue;
+      const b0 = Math.floor(tx * COUNTDOWN_BINS_PER_SEC);
+      const b1 = Math.max(b0 + 1, Math.min(sp.n, Math.ceil(tx2 * COUNTDOWN_BINS_PER_SEC)));
+      if (b0 >= sp.n) continue;
+      let p = 0;
+      for (let b = b0; b < b1; b++) if (sp.peak[b] > p) p = sp.peak[b];
+      const outOfRange = !loop && (tx > le || tx < ls);
+      const played = (tStart + x * secPerPx) < t;
+      const alpha = outOfRange ? 0.12 : played ? 0.35 : 1;
+      const hgt = Math.max(1 * dpr, p * amp);
+      g.fillStyle = waveColor(alpha);
+      g.fillRect(x, mid - hgt, 1, hgt * 2);
+    }
+
+    // Ligne centrale discrète
+    g.fillStyle = 'rgba(255,255,255,0.06)';
+    g.fillRect(0, Math.round(mid), W, 1);
+
+    // Fin (cue-out / fin de fichier) : ligne rouge + zone assombrie
+    if (!loop) {
+      const endX = headX + (le - t) / secPerPx;
+      if (endX < W) {
+        g.fillStyle = 'rgba(0,0,0,0.55)';
+        g.fillRect(Math.max(0, endX), 0, W - Math.max(0, endX), H);
+        g.fillStyle = '#ef4444';
+        g.fillRect(Math.round(endX) - dpr, 0, 2 * dpr, H);
+        g.font = `700 ${Math.round(13 * dpr)}px Inter, sans-serif`;
+        g.fillText('FIN', Math.round(endX) + 6 * dpr, 18 * dpr);
+      }
+      // Repères de secondes avant la fin (10 s, 5 s)
+      [10, 5].forEach(s => {
+        const x = headX + (le - s - t) / secPerPx;
+        if (x > headX && x < W) {
+          g.fillStyle = s === 5 ? 'rgba(239,68,68,0.55)' : 'rgba(245,158,11,0.45)';
+          g.fillRect(Math.round(x), 0, dpr, H);
+          g.font = `600 ${Math.round(11 * dpr)}px Inter, sans-serif`;
+          g.fillText(`-${s}s`, Math.round(x) + 4 * dpr, H - 8 * dpr);
+        }
+      });
+    }
+
+    // Tête de lecture
+    g.fillStyle = '#fafafa';
+    g.fillRect(headX - dpr, 0, 2 * dpr, H);
+    g.beginPath();
+    g.moveTo(headX - 7 * dpr, 0); g.lineTo(headX + 7 * dpr, 0); g.lineTo(headX, 9 * dpr);
+    g.fill();
+
+    // Bordure d'alerte quand la fin approche
+    if (!loop && rem <= COUNTDOWN_ALERT_SEC) {
+      g.strokeStyle = 'rgba(239,68,68,0.9)';
+      g.lineWidth = 4 * dpr;
+      g.strokeRect(0, 0, W, H);
+    }
+  }
+
+  function drawOverview(cart, sp, t, dur, ls, le) {
+    const c = el.over, { W, H } = fitCanvas(c), g = c.getContext('2d');
+    g.clearRect(0, 0, W, H);
+    const mid = H / 2, amp = H * 0.45 / sp.maxPeak;
+    const binsPerPx = sp.n / W;
+    const posX = (t / dur) * W;
+    for (let x = 0; x < W; x++) {
+      const b0 = Math.floor(x * binsPerPx), b1 = Math.max(b0 + 1, Math.floor((x + 1) * binsPerPx));
+      if (b0 >= sp.n) break;
+      let p = 0;
+      for (let b = b0; b < b1 && b < sp.n; b++) if (sp.peak[b] > p) p = sp.peak[b];
+      const tx = (x / W) * dur;
+      const outside = tx < ls || tx > le;
+      g.fillStyle = waveColor(outside ? 0.12 : x < posX ? 0.3 : 0.85);
+      const h = Math.max(1, p * amp);
+      g.fillRect(x, mid - h, 1, h * 2);
+    }
+    g.fillStyle = '#fafafa';
+    g.fillRect(Math.round(posX) - 1, 0, 2, H);
+  }
+
+  function clearCanvas(c) {
+    const { W, H } = fitCanvas(c);
+    c.getContext('2d').clearRect(0, 0, W, H);
+  }
+
+  function frame() {
+    if (w.closed) { if (countdownWin === w) countdownWin = null; return; }
+    try {
+      el.clock.textContent = new Date().toLocaleTimeString('fr-FR');
+      el.zoom.textContent = `${view.windowSec} s`;
+
+      const cart = pickCountdownCart();
+      const others = Array.from(document.querySelectorAll('.cart'))
+        .filter(c => c !== cart && isCartPlaying(c));
+      el.others.innerHTML = others.length
+        ? 'Aussi en lecture : ' + others.map(c => {
+            const label = c.querySelector('.label').textContent;
+            const rem = c.querySelector('.time').textContent;
+            return `<span>#${+c.dataset.idx + 1} ${label.replace(/[<&]/g, ch => ch === '<' ? '&lt;' : '&amp;')} ${rem}</span>`;
+          }).join('')
+        : '';
+
+      if (!cart) {
+        el.num.textContent = '–'; el.num.style.background = '';
+        el.title.textContent = 'Aucun son démarré';
+        el.state.textContent = 'ARRÊTÉ'; el.state.className = 'state';
+        el.remain.textContent = '--:--'; el.remain.className = 'remain';
+        el.elapsed.textContent = '--:--'; el.total.textContent = '--:--';
+        el.empty.textContent = 'En attente du lancement d\u2019une cartouche…';
+        clearCanvas(el.wave); clearCanvas(el.over);
+      } else {
+        const playing = isCartPlaying(cart);
+        const loop = !!cart.audio.loop;
+        const buf = cart.audioBuffer;
+        const dur = buf ? buf.duration : getCartDuration(cart);
+        const raw = cart._glActive ? glCurrentTime(cart) : cart.audio.currentTime;
+        const t = smoothTime(cart, raw, playing && !cart._glActive);
+        const ls = (cart.cueIn ?? 0) * (dur || 0);
+        const le = (cart.cueOut ?? 1) * (dur || 0);
+        const rem = Math.max(0, le - t);
+
+        el.num.textContent = `#${+cart.dataset.idx + 1}`;
+        el.num.style.background = cart.style.background || '';
+        el.title.textContent = cart.querySelector('.label').textContent;
+        const atStart = Math.abs(t - ls) < 0.05;
+        el.state.textContent = playing ? (loop ? '∞ BOUCLE' : '▶ EN LECTURE') : (atStart ? '■ ARRÊTÉ' : '❚❚ PAUSE');
+        el.state.className = 'state' + (playing ? (loop ? ' loop' : ' playing') : '');
+        el.remain.textContent = dur ? '-' + formatCountdown(rem) : '--:--';
+        el.remain.className = 'remain' + (playing && !loop
+          ? (rem <= COUNTDOWN_ALERT_SEC ? ' alert' : rem <= COUNTDOWN_WARN_SEC ? ' warn' : '')
+          : '');
+        el.elapsed.textContent = dur ? formatTime(Math.max(0, t - ls)) : '--:--';
+        el.total.textContent   = dur ? formatTime(le - ls) : '--:--';
+
+        if (buf && dur) {
+          const sp = computeWavePeaks(buf);
+          el.empty.textContent = '';
+          drawWave(cart, sp, t, dur, ls, le, loop && playing, rem);
+          drawOverview(cart, sp, t, dur, ls, le);
+        } else {
+          el.empty.textContent = 'Analyse du fichier…';
+          clearCanvas(el.wave); clearCanvas(el.over);
+        }
+      }
+    } catch (err) {
+      console.warn('[Décompte]', err);
+    }
+    w.requestAnimationFrame(frame);
+  }
+  w.requestAnimationFrame(frame);
+}
+
+// Ferme la vue décompte avec la page principale (elle en dépend entièrement).
+window.addEventListener('pagehide', () => {
+  if (countdownWin && !countdownWin.closed) countdownWin.close();
+});
+
+/* =============================================================
    9. BOOTSTRAP / MAIN
    ============================================================= */
 
 document.addEventListener('DOMContentLoaded', () => {
+
+  /* ── Version ──────────────────────────────────────────── */
+  console.info(`RadioTools CartWall v${APP_VERSION}`);
+  const versionEl = document.getElementById('appVersion');
+  if (versionEl) versionEl.textContent = `Version ${APP_VERSION}`;
+  // Si la page et le script ne sont pas de la même version (cache périmé),
+  // on le signale : un rechargement forcé (Ctrl+F5) règle le problème.
+  const htmlVersion = document.querySelector('meta[name="app-version"]')?.content;
+  if (htmlVersion && htmlVersion !== APP_VERSION) {
+    console.warn(`Version incohérente : page v${htmlVersion}, script v${APP_VERSION}`);
+    if (versionEl) {
+      versionEl.textContent = `⚠️ Page v${htmlVersion} / script v${APP_VERSION} – Ctrl+F5`;
+      versionEl.classList.add('mismatch');
+    }
+  }
 
   /* ── Build cart grid ──────────────────────────────────── */
   const grid = document.getElementById('grid');
@@ -2360,7 +3268,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (cart.audio.src) {
         playPauseOrReset(cart);
       } else {
-        pickFile(f => assignFile(cart, f));
+        pickFiles(files => assignFiles(cart, files));
       }
     });
 
@@ -2369,8 +3277,7 @@ document.addEventListener('DOMContentLoaded', () => {
     cart.addEventListener('drop', e => {
       e.preventDefault();
       if (isClient) return;
-      const f = e.dataTransfer.files[0];
-      if (f && f.type.startsWith('audio/')) assignFile(cart, f);
+      assignFiles(cart, Array.from(e.dataTransfer.files || []));
     });
 
     /* Right-click context menu */
@@ -2396,6 +3303,10 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('stopAll').onclick = stopAll;
   document.getElementById('clearAll').onclick = clearAllFiles;
   document.getElementById('savePalette').onclick = saveConfig;
+  document.getElementById('countdownBtn').onclick = () => {
+    document.getElementById('moreDropdown')?.classList.remove('open');
+    openCountdownWindow();
+  };
   document.getElementById('loadPalette').onclick = () =>
     document.getElementById('paletteLoader').click();
   document.getElementById('paletteLoader').onchange = loadConfig;
