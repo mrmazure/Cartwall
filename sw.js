@@ -8,7 +8,7 @@
 
 // Version de l'app : doit correspondre à APP_VERSION (js/app.js) et aux
 // ?v= de index.html. Changer cette valeur purge l'ancien cache.
-const VERSION = '3.0';
+const VERSION = '3.1';
 const CACHE = `cartwall-v${VERSION}`;
 // Chemins relatifs à l'emplacement de sw.js : l'app fonctionne aussi
 // dans un sous-dossier (ex. https://exemple.be/cartwall/).

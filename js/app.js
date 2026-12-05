@@ -24,7 +24,7 @@
  *  - index.html : <meta name="app-version"> et les ?v= (css, js, manifest)
  *  - sw.js      : VERSION (purge le cache hors-ligne)
  */
-const APP_VERSION = '3.0';
+const APP_VERSION = '3.1';
 
 const NB_CARTS = 25;
 const FADE_MS = 500;
@@ -337,13 +337,13 @@ function setCartVolume(cartEl, vol) {
 }
 
 /* ---------------------------------------------------------------
-   3d. NORMALISATION (EBU R128, -23 LUFS)
+   3d. NORMALISATION (loudness BS.1770, cible NORM_TARGET_LUFS)
    Le fichier n'est jamais modifié : on mesure son loudness intégré
    (ITU-R BS.1770-4) et on applique un gain à la lecture. Désactiver
    la normalisation remet simplement ce gain à 1.
    --------------------------------------------------------------- */
 
-const NORM_TARGET_LUFS = -23;
+const NORM_TARGET_LUFS = -10;
 /** Crête max autorisée après gain (dBFS) : évite l'écrêtage en cas de boost. */
 const NORM_MAX_PEAK_DB = -1;
 
@@ -518,7 +518,7 @@ function resetNormalization(cartEl) {
 }
 
 /**
- * Active / désactive la normalisation à -23 LUFS d'une cartouche.
+ * Active / désactive la normalisation (NORM_TARGET_LUFS) d'une cartouche.
  * La mesure n'est faite qu'une fois par fichier (gardée en cache).
  * @param {HTMLElement} cartEl
  * @param {boolean} on
@@ -581,7 +581,7 @@ async function setCartNormalization(cartEl, on) {
   return true;
 }
 
-/** Badge « -23 » (ou « … » pendant l'analyse) sur la cartouche normalisée. */
+/** Badge « -10 LUFS » (ou « … » pendant l'analyse) sur la cartouche normalisée. */
 function updateNormBadge(cartEl) {
   let badge = cartEl.querySelector('.norm-badge');
   if (!cartEl.normalize) { if (badge) badge.remove(); return; }
@@ -1152,7 +1152,7 @@ function buildContextMenu(cartEl) {
   };
   menu.appendChild(btnLoop);
 
-  // Normalisation -23 LUFS (on/off) — désactivée si la cartouche est vide
+  // Normalisation LUFS (on/off) — désactivée si la cartouche est vide
   const hasAudio = !!(cartEl && cartEl.file);
   const isNorm   = hasAudio && cartEl.normalize;
   const btnNorm  = document.createElement('button');
