@@ -572,13 +572,29 @@ async function setCartNormalization(cartEl, on) {
   }
   if (!cartEl.normalize || cartEl.file !== file) return false;
   // Boost (> 0 dB) : passage par Web Audio, seulement si le contexte peut sortir
-  // sur la carte son choisie. Sinon on n'amplifie pas (gain plafonné à 0 dB
-  // par nativeVolume) plutôt que de sortir sur la mauvaise carte son.
+  // sur la carte son choisie. Sinon la normalisation est refusée avec un message,
+  // plutôt que de sortir sur la mauvaise carte son.
   if (cartEl.normGain > 1 && canRouteToSelectedOutput()) ensureMediaRoute(cartEl);
+  if (isNormBoostBlocked(cartEl)) {
+    cartEl.normalize = false;
+    applyCartGainLive(cartEl);
+    updateNormBadge(cartEl);
+    showNormUnsupportedToast();
+    return false;
+  }
   applyCartGainLive(cartEl);
   updateNormBadge(cartEl);
   scheduleAutoSave();
   return true;
+}
+
+/** Message « navigateur incompatible », affiché une seule fois si plusieurs cartouches sont concernées. */
+let _normToastUntil = 0;
+function showNormUnsupportedToast() {
+  if (Date.now() < _normToastUntil) return;
+  const ms = 8000;
+  _normToastUntil = Date.now() + ms;
+  showToast('⚠️ Normalisation impossible : ce navigateur ne peut pas amplifier le son vers la carte son choisie. Utilisez un navigateur compatible à jour : Brave, Chrome ou Edge.', 'warn', ms);
 }
 
 /** Badge « -10 LUFS » (ou « … » pendant l'analyse) sur la cartouche normalisée. */
@@ -596,12 +612,9 @@ function updateNormBadge(cartEl) {
   } else {
     badge.textContent = `${NORM_TARGET_LUFS} LUFS`;
     const db = 20 * Math.log10(cartEl.normGain || 1);
-    const blocked = isNormBoostBlocked(cartEl);
     badge.title = `Mesuré : ${cartEl.loudness.toFixed(1)} LUFS · gain ${db >= 0 ? '+' : ''}${db.toFixed(1)} dB` +
-      (cartEl.normLimited ? ' (limité pour éviter l\'écrêtage)' : '') +
-      (blocked ? '\nAmplification non appliquée : ce navigateur ne peut pas amplifier vers la carte son choisie (gain plafonné à 0 dB).' : '');
+      (cartEl.normLimited ? ' (limité pour éviter l\'écrêtage)' : '');
   }
-  badge.classList.toggle('limited', !!cartEl.normLimited || isNormBoostBlocked(cartEl));
 }
 
 /**
